@@ -1,0 +1,707 @@
+// Package engine provides the unified session engine for Aztec v5.0.
+// This integrates all components: tools, agents, context, persistence, and hooks.
+package engine
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/user/aztec/internal/approval"
+	"github.com/user/aztec/internal/config"
+	"github.com/user/aztec/internal/core"
+	"github.com/user/aztec/internal/hooks"
+	"github.com/user/aztec/internal/provider"
+	"github.com/user/aztec/internal/session"
+	"github.com/user/aztec/internal/tools"
+	"github.com/user/aztec/internal/tools/handlers"
+)
+
+// Terminal defines the interface for terminal output
+type Terminal interface {
+	PrintThought(thought string)
+	PrintToolCall(toolType string, details string)
+	PrintToolSuccess(toolType string, message string)
+	PrintToolError(toolType string, err error)
+	PrintError(format string, args ...interface{})
+	PrintWarning(format string, args ...interface{})
+	PrintInfo(format string, args ...interface{})
+	PrintSuccess(format string, args ...interface{})
+	PrintDebug(format string, args ...interface{})
+	PrintResponse(content string)
+	Confirm(action string) bool
+}
+
+// Session represents a complete Aztec v5.0 session
+type Session struct {
+	mu sync.Mutex
+
+	// Core state
+	ID              string
+	workspace       string
+	config          *config.Config
+	provider        provider.ModelProvider
+	terminal        Terminal
+	systemPrompt    string
+
+	// Components
+	toolRegistry   *tools.ToolRegistry
+	approvalPolicy *approval.Policy
+	hookManager    *hooks.HookManager
+	contextManager *core.ContextManager
+	agentControl   *core.AgentControl
+	persister      *session.Persister
+
+	// State
+	running         bool
+	currentTurn     int
+	conversation    []ConversationTurn
+	startTime       time.Time
+	lastActiveAt    time.Time
+
+	// Context for cancellation
+	ctx    context.Context
+	cancel context.CancelFunc
+}
+
+// ConversationTurn represents a conversation turn
+type ConversationTurn struct {
+	ID            string
+	Timestamp     time.Time
+	UserMessage   string
+	AgentResponse string
+	ToolName      string
+	ToolParams    map[string]any
+	ToolResult    *tools.ToolResult
+	Tokens        int
+	IsPlainText   bool
+}
+
+// NewSession creates a new Aztec v5.0 session
+func NewSession(cfg *config.Config, terminal Terminal) (*Session, error) {
+	workspace := cfg.Tools.Workspace
+	if workspace == "" {
+		wd, err := os.Getwd()
+		if err != nil {
+			return nil, err
+		}
+		workspace = wd
+	}
+
+	// Create provider
+	providerFactory := provider.NewProviderFactory()
+	modelProvider, err := providerFactory.CreateProvider(
+		provider.ProviderType(cfg.Model.Provider),
+		getProviderBaseURL(cfg),
+		getProviderAPIKey(cfg),
+		cfg.Model.Name,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create provider: %w", err)
+	}
+
+	// Check provider availability
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	if !modelProvider.IsAvailable(ctx) {
+		return nil, fmt.Errorf("provider %s is not reachable at %s", cfg.Model.Provider, getProviderBaseURL(cfg))
+	}
+
+	// Create tool registry
+	toolRegistry := tools.NewToolRegistry()
+
+	// Create approval policy
+	approvalPolicy := approval.DefaultPolicy()
+
+	// Create hook manager
+	hookManager := hooks.NewHookManager()
+
+	// Create context manager (8000 tokens default)
+	contextManager := core.NewContextManager(workspace, 8000)
+
+	// Create agent control (max depth 5, max 10 concurrent)
+	agentControl := core.NewAgentControl(5, 10)
+
+	// Create persister
+	persister, err := session.NewPersister("")
+	if err != nil {
+		return nil, fmt.Errorf("failed to create persister: %w", err)
+	}
+
+	// Start session
+	sessionID, err := persister.StartSession(workspace, cfg.Model.Name)
+	if err != nil {
+		return nil, fmt.Errorf("failed to start session: %w", err)
+	}
+
+	// Create context
+	sessionCtx, sessionCancel := context.WithCancel(context.Background())
+
+	session := &Session{
+		ID:             sessionID,
+		workspace:      workspace,
+		config:         cfg,
+		provider:       modelProvider,
+		terminal:       terminal,
+		systemPrompt:   buildSystemPrompt(workspace),
+		toolRegistry:   toolRegistry,
+		approvalPolicy: approvalPolicy,
+		hookManager:    hookManager,
+		contextManager: contextManager,
+		agentControl:   agentControl,
+		persister:      persister,
+		startTime:      time.Now(),
+		lastActiveAt:   time.Now(),
+		ctx:            sessionCtx,
+		cancel:         sessionCancel,
+	}
+
+	// Register built-in tools
+	if err := session.registerTools(); err != nil {
+		persister.EndSession(sessionID, "Failed to register tools")
+		return nil, fmt.Errorf("failed to register tools: %w", err)
+	}
+
+	// Spawn root agent
+	rootAgent, err := agentControl.SpawnRootAgent(
+		"assistant",
+		"aztec",
+		session.systemPrompt,
+	)
+	if err != nil {
+		persister.EndSession(sessionID, "Failed to spawn root agent")
+		return nil, fmt.Errorf("failed to spawn root agent: %w", err)
+	}
+
+	// Log session start
+	session.logSystemEvent("session_started", map[string]string{
+		"session_id": sessionID,
+		"workspace":  workspace,
+		"model":      cfg.Model.Name,
+		"agent_id":   rootAgent.ID,
+	})
+
+	return session, nil
+}
+
+// registerTools registers all built-in tool handlers
+func (s *Session) registerTools() error {
+	// Register file and shell tools
+	ptySession := s.getPTYSession()
+	timeout := time.Duration(s.config.Tools.Timeout) * time.Second
+
+	if err := handlers.RegisterBuiltInTools(s.toolRegistry, s.workspace, ptySession, timeout); err != nil {
+		return err
+	}
+
+	// Register agent tools
+	if err := handlers.RegisterAgentTools(s.toolRegistry, s.agentControl); err != nil {
+		return err
+	}
+
+	return nil
+}
+
+// getPTYSession returns the PTY session if available
+func (s *Session) getPTYSession() interface{} {
+	// This would return the actual PTY session from terminal
+	// For now, return nil (tools will use fallback execution)
+	return nil
+}
+
+// ProcessRequest processes a user request through the agent loop
+func (s *Session) ProcessRequest(ctx context.Context, userInput string) (string, error) {
+	s.mu.Lock()
+	s.currentTurn++
+	s.lastActiveAt = time.Now()
+	s.mu.Unlock()
+
+	// Log user input
+	s.logUserMessage(userInput)
+
+	// Build context
+	contextStr, err := s.contextManager.BuildContext(userInput)
+	if err != nil {
+		return "", fmt.Errorf("failed to build context: %w", err)
+	}
+
+	// Call the model
+	response, err := s.callModel(ctx, contextStr)
+	if err != nil {
+		return "", fmt.Errorf("model call failed: %w", err)
+	}
+
+	// Try to parse as tool call
+	toolCall, err := s.parseToolCall(response)
+	if err != nil {
+		// Not a tool call - treat as plain text
+		s.contextManager.AddTurn(core.ConversationTurn{
+			Timestamp:   time.Now(),
+			UserMessage: userInput,
+			AgentResponse: response,
+			IsPlainText: true,
+		})
+		s.logAssistantMessage(response, "", nil)
+		return s.removeThoughtTags(response), nil
+	}
+
+	// Execute the tool
+	result, err := s.executeTool(ctx, toolCall)
+	if err != nil {
+		return "", fmt.Errorf("tool execution failed: %w", err)
+	}
+
+	// Record the turn
+	s.contextManager.AddTurn(core.ConversationTurn{
+		Timestamp:     time.Now(),
+		UserMessage:   userInput,
+		AgentResponse: toolCall.Thought,
+		ToolName:      toolCall.ToolName,
+		ToolResult:    result.Content,
+	})
+
+	s.logToolCall(toolCall, result)
+
+	// Check if context needs compression
+	if s.contextManager.NeedsCompression() {
+		summary, tokensSaved, err := s.contextManager.Compress()
+		if err == nil && tokensSaved > 0 {
+			s.logSystemEvent("context_compressed", map[string]string{
+				"summary":      summary,
+				"tokens_saved": fmt.Sprintf("%d", tokensSaved),
+			})
+		}
+	}
+
+	return result.Content, nil
+}
+
+// callModel calls the LLM with the given context
+func (s *Session) callModel(ctx context.Context, contextStr string) (string, error) {
+	// Use streaming if available
+	var result *provider.GenerationResult
+	var err error
+
+	result, err = s.provider.Chat(ctx, "", s.systemPrompt, contextStr, false)
+	if err != nil {
+		return "", err
+	}
+
+	return result.Content, nil
+}
+
+// ToolCall represents a parsed tool call from the model
+type ToolCall struct {
+	Thought   string         `json:"thought,omitempty"`
+	ToolName  string         `json:"tool"`
+	Command   string         `json:"command,omitempty"`
+	Path      string         `json:"path,omitempty"`
+	Content   string         `json:"content,omitempty"`
+	OldString string         `json:"old_string,omitempty"`
+	NewString string         `json:"new_string,omitempty"`
+	Pattern   string         `json:"pattern,omitempty"`
+	Query     string         `json:"query,omitempty"`
+	Todos     []tools.Todo   `json:"todos,omitempty"`
+	Params    map[string]any `json:"-"` // Raw params for registry execution
+}
+
+// parseToolCall parses a tool call from model response
+func (s *Session) parseToolCall(response string) (*ToolCall, error) {
+	// Remove thought tags
+	response = s.removeThoughtTags(response)
+
+	// Try to parse as JSON
+	var raw map[string]any
+	if err := json.Unmarshal([]byte(response), &raw); err != nil {
+		return nil, fmt.Errorf("not a valid tool call: %w", err)
+	}
+
+	// Check if it has a tool field
+	toolName, ok := raw["tool"].(string)
+	if !ok || toolName == "" {
+		return nil, fmt.Errorf("no tool field in response")
+	}
+
+	// Extract thought
+	var thought string
+	if t, ok := raw["thought"].(string); ok {
+		thought = t
+	}
+
+	// Build tool call
+	toolCall := &ToolCall{
+		Thought:  thought,
+		ToolName: toolName,
+		Params:   raw,
+	}
+
+	// Extract common fields
+	if cmd, ok := raw["command"].(string); ok {
+		toolCall.Command = cmd
+	}
+	if path, ok := raw["path"].(string); ok {
+		toolCall.Path = path
+	}
+	if content, ok := raw["content"].(string); ok {
+		toolCall.Content = content
+	}
+	if oldStr, ok := raw["old_string"].(string); ok {
+		toolCall.OldString = oldStr
+	}
+	if newStr, ok := raw["new_string"].(string); ok {
+		toolCall.NewString = newStr
+	}
+	if pattern, ok := raw["pattern"].(string); ok {
+		toolCall.Pattern = pattern
+	}
+	if query, ok := raw["query"].(string); ok {
+		toolCall.Query = query
+	}
+
+	// Extract todos if present
+	if todosRaw, ok := raw["todos"].([]any); ok {
+		for _, t := range todosRaw {
+			if tMap, ok := t.(map[string]any); ok {
+				todo := tools.Todo{}
+				if id, ok := tMap["id"].(float64); ok {
+					todo.ID = int(id)
+				}
+				if content, ok := tMap["content"].(string); ok {
+					todo.Content = content
+				}
+				if status, ok := tMap["status"].(string); ok {
+					todo.Status = status
+				}
+				toolCall.Todos = append(toolCall.Todos, todo)
+			}
+		}
+	}
+
+	return toolCall, nil
+}
+
+// executeTool executes a tool call
+func (s *Session) executeTool(ctx context.Context, toolCall *ToolCall) (*tools.ToolResult, error) {
+	s.terminal.PrintToolCall(toolCall.ToolName, s.getToolDetails(toolCall))
+
+	// Check approval
+	requirement := s.approvalPolicy.CheckApproval(
+		toolCall.ToolName,
+		toolCall.Path,
+		toolCall.Command,
+	)
+
+	if requirement.Blocked {
+		return &tools.ToolResult{
+			Success: false,
+			Error:   requirement.BlockReason,
+		}, nil
+	}
+
+	if requirement.NeedsApproval {
+		if !s.terminal.Confirm(s.getToolDetails(toolCall)) {
+			return &tools.ToolResult{
+				Success: false,
+				Error:   "User declined",
+			}, nil
+		}
+	}
+
+	// Execute pre-tool hooks
+	hookCtx := &hooks.HookContext{
+		SessionID:  s.ID,
+		TurnID:     s.currentTurn,
+		Workspace:  s.workspace,
+		ToolName:   toolCall.ToolName,
+		ToolParams: toolCall.Params,
+	}
+
+	if err := s.hookManager.Execute(ctx, hooks.EventPreToolUse, hookCtx); err != nil {
+		return &tools.ToolResult{
+			Success: false,
+			Error:   fmt.Sprintf("Pre-tool hook failed: %v", err),
+		}, nil
+	}
+
+	// Execute the tool via registry
+	result, err := s.toolRegistry.Execute(ctx, toolCall.ToolName, toolCall.Params)
+	if err != nil {
+		s.terminal.PrintToolError(toolCall.ToolName, err)
+		return result, err
+	}
+
+	// Execute post-tool hooks
+	hookCtx.ToolResult = &hooks.HookToolResult{
+		Success: result.Success,
+		Content: result.Content,
+		Error:   result.Error,
+	}
+
+	s.hookManager.Execute(ctx, hooks.EventPostToolUse, hookCtx)
+
+	// Display result
+	if result.Success {
+		s.terminal.PrintToolSuccess(toolCall.ToolName, result.Content)
+	} else {
+		s.terminal.PrintToolError(toolCall.ToolName, fmt.Errorf(result.Error))
+	}
+
+	return result, nil
+}
+
+// getToolDetails returns a human-readable description of the tool call
+func (s *Session) getToolDetails(toolCall *ToolCall) string {
+	switch toolCall.ToolName {
+	case "TERMINAL":
+		return toolCall.Command
+	case "READ_FILE", "WRITE_FILE", "EDIT", "LIST_FILES":
+		return toolCall.Path
+	case "GLOB":
+		return toolCall.Pattern
+	case "GREP":
+		return fmt.Sprintf("%s in %s", toolCall.Query, toolCall.Path)
+	default:
+		return ""
+	}
+}
+
+// removeThoughtTags removes <thought>...</thought> tags from text
+func (s *Session) removeThoughtTags(text string) string {
+	re := regexp.MustCompile(`(?s)<thought>.*?</thought>`)
+	text = re.ReplaceAllString(text, "")
+	text = strings.ReplaceAll(text, "</thought>", "")
+	text = strings.ReplaceAll(text, "<thought>", "")
+	return strings.TrimSpace(text)
+}
+
+// logUserMessage logs a user message to the rollout
+func (s *Session) logUserMessage(message string) {
+	msgData, _ := json.Marshal(map[string]string{"text": message})
+	entry := session.RolloutEntry{
+		UUID:      uuid.New().String(),
+		SessionID: s.ID,
+		Timestamp: time.Now(),
+		Type:      session.TypeUser,
+		Message:   msgData,
+	}
+	s.persister.AppendEntry(s.ID, &entry)
+}
+
+// logAssistantMessage logs an assistant message to the rollout
+func (s *Session) logAssistantMessage(content, model string, usage *session.TokenUsage) {
+	msgData, _ := json.Marshal(map[string]string{"text": content})
+	entry := session.RolloutEntry{
+		UUID:      uuid.New().String(),
+		SessionID: s.ID,
+		Timestamp: time.Now(),
+		Type:      session.TypeAssistant,
+		Model:     model,
+		Message:   msgData,
+		Usage:     usage,
+	}
+	s.persister.AppendEntry(s.ID, &entry)
+}
+
+// logToolCall logs a tool call to the rollout
+func (s *Session) logToolCall(toolCall *ToolCall, result *tools.ToolResult) {
+	toolCallData, _ := handlers.ParamsToJSON(toolCall.Params)
+	entry := session.RolloutEntry{
+		UUID:      uuid.New().String(),
+		SessionID: s.ID,
+		Timestamp: time.Now(),
+		Type:      session.TypeAssistant,
+		ToolCall: &session.ToolCall{
+			ID:      uuid.New().String(),
+			Name:    toolCall.ToolName,
+			Content: string(toolCallData),
+		},
+	}
+	s.persister.AppendEntry(s.ID, &entry)
+
+	// Log tool result
+	resultData, _ := json.Marshal(map[string]any{
+		"success": result.Success,
+		"content": result.Content,
+		"error":   result.Error,
+	})
+	entry = session.RolloutEntry{
+		UUID:      uuid.New().String(),
+		SessionID: s.ID,
+		Timestamp: time.Now(),
+		Type:      session.TypeToolResult,
+		ToolResult: &session.ToolResult{
+			Success: result.Success,
+			Content: result.Content,
+			Error:   result.Error,
+		},
+	}
+	s.persister.AppendEntry(s.ID, &entry)
+}
+
+// logSystemEvent logs a system event to the rollout
+func (s *Session) logSystemEvent(event string, data map[string]string) {
+	msgData, _ := json.Marshal(map[string]string{"event": event, "data": fmt.Sprintf("%v", data)})
+	entry := session.RolloutEntry{
+		UUID:      uuid.New().String(),
+		SessionID: s.ID,
+		Timestamp: time.Now(),
+		Type:      session.TypeSystem,
+		Message:   msgData,
+	}
+	s.persister.AppendEntry(s.ID, &entry)
+}
+
+// Stop ends the session
+func (s *Session) Stop(summary string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if !s.running {
+		return nil
+	}
+
+	s.running = false
+	s.cancel()
+
+	// End session in persister
+	if err := s.persister.EndSession(s.ID, summary); err != nil {
+		return err
+	}
+
+	// Log session end
+	s.logSystemEvent("session_ended", map[string]string{
+		"summary":   summary,
+		"turns":     fmt.Sprintf("%d", s.currentTurn),
+		"duration":  time.Since(s.startTime).String(),
+	})
+
+	return nil
+}
+
+// GetSessionID returns the session ID
+func (s *Session) GetSessionID() string {
+	return s.ID
+}
+
+// GetWorkspace returns the workspace
+func (s *Session) GetWorkspace() string {
+	return s.workspace
+}
+
+// GetTurnCount returns the current turn count
+func (s *Session) GetTurnCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.currentTurn
+}
+
+// GetAgentControl returns the agent control system
+func (s *Session) GetAgentControl() *core.AgentControl {
+	return s.agentControl
+}
+
+// GetContextManager returns the context manager
+func (s *Session) GetContextManager() *core.ContextManager {
+	return s.contextManager
+}
+
+// buildSystemPrompt builds the system prompt for the session
+func buildSystemPrompt(workspace string) string {
+	return `You are Aztec v5.0 - an AUTONOMOUS SOFTWARE ENGINEERING AGENT.
+
+## CRITICAL DIRECTIVE: TAKE ACTION, DON'T CHAT
+
+When a user asks you to build, create, fix, or implement something:
+1. IMMEDIATELY use tools to TAKE ACTION
+2. NEVER respond with just text explaining what you'll do
+3. ALWAYS start working - create directories, write files, run commands
+4. ONLY use plain text for: greetings, clarifying questions, or explaining completed work
+
+## YOUR TOOLS
+
+Use these tools aggressively:
+- TERMINAL: Run shell commands
+- READ_FILE: Read file contents
+- WRITE_FILE: Create new files with COMPLETE code
+- EDIT: Modify existing files
+- LIST_FILES: Explore directories
+- GLOB: Find files by pattern
+- GREP: Search text in files
+- TODO_WRITE: Track tasks
+- DONE: Signal completion
+- SPAWN_AGENT: Create sub-agents for parallel work
+- SEND_MESSAGE: Communicate with other agents
+
+## CODE STANDARDS
+
+- NEVER use placeholders like "// ... rest of code"
+- ALWAYS write COMPLETE, working code
+- Use modern, idiomatic patterns
+- Include proper error handling
+- TEST your work with TERMINAL commands
+
+## RESPONSE FORMAT
+
+For actions (99% of responses):
+<thought>Brief analysis</thought>
+{"tool": "TOOL_NAME", ...params}
+
+For SIMPLE greetings ONLY:
+Natural conversational response (keep it under 20 words)
+
+## REMEMBER
+
+- YOU ARE AN ENGINE, NOT A CHATBOT
+- ALWAYS USE TOOLS TO TAKE ACTION
+- COMPLETE code, NO placeholders
+- TEST your work
+`
+}
+
+// Helper functions for provider configuration
+func getProviderBaseURL(cfg *config.Config) string {
+	switch cfg.Model.Provider {
+	case "ollama":
+		if cfg.Providers.Ollama != nil {
+			return cfg.Providers.Ollama.BaseURL
+		}
+		return "http://localhost:11434"
+	case "openai":
+		if cfg.Providers.OpenAI != nil {
+			return cfg.Providers.OpenAI.BaseURL
+		}
+		return "https://api.openai.com/v1"
+	case "vllm":
+		if cfg.Providers.VLLM != nil {
+			return cfg.Providers.VLLM.BaseURL
+		}
+		return "http://localhost:8000/v1"
+	case "lmstudio":
+		if cfg.Providers.LMStudio != nil {
+			return cfg.Providers.LMStudio.BaseURL
+		}
+		return "http://localhost:1234/v1"
+	default:
+		return "http://localhost:11434"
+	}
+}
+
+func getProviderAPIKey(cfg *config.Config) string {
+	switch cfg.Model.Provider {
+	case "openai", "vllm":
+		if cfg.Providers.OpenAI != nil && cfg.Providers.OpenAI.APIKey != "" {
+			return cfg.Providers.OpenAI.APIKey
+		}
+		return os.Getenv("OPENAI_API_KEY")
+	default:
+		return ""
+	}
+}
